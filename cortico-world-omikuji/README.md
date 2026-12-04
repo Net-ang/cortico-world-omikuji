@@ -155,8 +155,36 @@ pet 模式且当天还没写时，牌面显示「桌宠还没写这一签 ——
 | `worlds.omikuji.enabled` | `false` | 总开关 |
 | `worlds.omikuji.wording` | `"pet"` | `pet` 或 `builtin`，下拉选择，热改。默认 `pet` |
 | `worlds.omikuji.salt` | `""` | 固定的本机盐，**只用于七天以外的日期回落**。留空用自动生成的那一个 |
+| `worlds.omikuji.imageProvider` | `"off"` | 生图供应商：`off` / `openai` / `gemini` / `qwen` / `seedream`。默认关，开了也只是多一个按钮 |
+| `worlds.omikuji.imageKey` | `""` | 那一家的 key。留空则面板不显示生图按钮 |
+| `worlds.omikuji.imageBaseUrl` | `""` | 一般留空。填了业务空间专属域名却报 403 时，清空它最省事 |
+| `worlds.omikuji.imageModel` | `""` | 一般留空。账号里没有预设模型时填这里 |
+| `worlds.omikuji.imageSaveDir` | `""` | 生成图的落盘目录，留空用「图片\精灵日签」 |
 
 当天的签由当天现摇的随机盐决定，改 `salt` 不会动今天的签（除非今天还没要过签、盐还没生成）；改 `wording` 只改变措辞来源，分数与档位不动。
+
+### 生图的兜底顺序（四家一致）
+
+生图不是「发一次了事」：四家都按「地址 × 模型」往下试，出图即止。失败按**性质**分岔，而不是按顺序瞎试：
+
+| 失败的形状 | 归到哪一类 | 怎么处理 |
+|---|---|---|
+| `403 Workspace endpoint access denied`、401、404（空体，路由不存在）、5xx | 地址层面 | 换下一个地址；一条地址不通就不再拿别的模型名撞它 |
+| `Model not exist` / `model_not_found` / `is not found` / `does not exist` | 模型层面 | 换下一个模型名，并**问一次服务端 `/models`**，把账号里真有的生图模型接在梯队后面 |
+| 400/422 且提到 `size` / 像素 / 分辨率 | 参数层面 | 原地补救：先换尺寸字段名（`size` ↔ `image_size`），再不行就摘掉尺寸用服务端默认值 |
+| 429、其它 400/422 | 不兜底 | 原话直说，别拿额度试错 |
+
+细节：
+
+1. **地址轴**：千问有两条通道（兼容 / 原生）与公共域名兜底，顺序是「你填的 → 同 host 另一条通道 → `dashscope.aliyuncs.com` 的原生与兼容通道」；其余三家只有一条地址，但同样享受后面的模型兜底。
+2. **模型轴**：`你填的（或预设）→ 各家的梯队 → 服务端目录里列出的（版本高的先来，`-pro` 往后放）`。
+   - openai：`gpt-image-1` → `gpt-image-1-mini` → `dall-e-3`
+   - gemini：`gemini-2.5-flash-image` → `gemini-3-pro-image-preview` → `gemini-2.0-flash-preview-image-generation`
+   - qwen：`qwen-image` → `qwen-image-3.0` → `qwen-image-2.0` → `qwen-image-plus`
+   - seedream：`doubao-seedream-5-0-260128` → `doubao-seedream-5-0-pro-260628` → `doubao-seedream-3-0-t2i-250415`（老名字，保底用）
+3. **尺寸**：方舟 seedream 5.0 / 4.5 最低 3,686,400 像素（2560×1440），`1024²` 必被 400 打回，所以默认给 `2048x2048`；OpenAI 用 `1024x1024`；千问原生通道不带尺寸。
+4. 一次生图最多 12 个请求，失败不发图、不花钱，只花时间；超时与连不上立即收手。
+5. 兜底成功时，面板会多一行「这次走的是备用路线：…」，写明实际用的地址、模型，以及你填的那一组为什么没通。
 
 数据文件都在部署的数据目录里：
 

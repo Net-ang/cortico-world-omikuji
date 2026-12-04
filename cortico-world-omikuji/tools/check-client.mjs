@@ -32,6 +32,21 @@ for (const key of ['webUiClient', 'webUiStyle']) {
   else ok.push(`${key} → ${rel}`);
 }
 
+/*
+ * 页脚的构建号必须真等于包版本。
+ *
+ * 这行字是「装没装上、有没有吃到旧缓存」唯一的现场证据：如果它漂了（0.5.18 那次就漂成了 0.5.17），
+ * 用户在页脚看到的版本号是假的，排查会整条走歪。所以发版前必须对得上。
+ */
+{
+  const rel = pkg.cortico?.webUiClient ?? 'dist/webui.js';
+  const client = existsSync(join(packageDir, rel)) ? readFileSync(join(packageDir, rel), 'utf8') : '';
+  const build = /const BUILD = '([^']+)'/.exec(client)?.[1];
+  if (!build) failures.push(`${rel} has no \`const BUILD = '...'\`; the footer version tag cannot be verified.`);
+  else if (build !== pkg.version) failures.push(`${rel} BUILD is ${build} but package.json is ${pkg.version}; bump them together.`);
+  else ok.push(`footer version tag → v${build}`);
+}
+
 // 干装载拿声明的面板 id；与 bundle 实现对账。
 const world = OMIKUJI.create({
   id: OMIKUJI.id,

@@ -9,7 +9,7 @@
  */
 
 /** 面板构建号：页脚里淡淡地写出来，装错/缓存旧版时一眼能看出来。 */
-const BUILD = '0.5.4';
+const BUILD = '0.5.20';
 
 const TEXT = {
   zh: {
@@ -63,6 +63,35 @@ const TEXT = {
     zyTileJi: '吉',
     zyTileEmpty: '这里什么也没有',
     zyLegend: '九片里藏着三枚「吉」，五次之内把它们全翻出来。',
+    // 生图
+    imgTitle: '配图',
+    imgHintOff: '想给这一签配一张图？去设置里把「生图供应商」打开，填上你自己的 key 就行。',
+    imgLocalGen: '存一张签纸图',
+    imgLocalBusy: '正在写…',
+    imgLocalAgain: '再存一张',
+    imgLocalNote: '没开 AI 生图，就本地画一张：烫金云纹卷轴，只有签文与档位。',
+    imgLocalFailed: '画不出来：',
+    imgKeyLabel: '生图 key',
+    imgHintKeyOnly: '把 key 贴在这里就会按格式自动匹配供应商（sk-… 认 OpenAI、AIza… 认 Gemini、sk-+32 位十六进制认千问、UUID 认即梦）。',
+    imgHintSettings: '想用 AI 画，去设置里选「生图供应商」并填 key（贴进去会按格式自动匹配）；不填也能存这张签纸图。',
+    imgKeySave: '保存',
+    imgKeySaved: '已保存，不会显示出来',
+    imgKeyRemembered: '已记住：',
+    imgGen: '生一张配图',
+    imgGenBusy: '正在画…',
+    imgAgain: '再生成一张',
+    imgSavedTo: '已存到',
+    imgSaveFailed: '图生成好了，但没能存进文件夹：',
+    imgFailed: '没画成：',
+    imgDetour: '这次走的是备用路线：',
+    imgDoneTitle: '画好了',
+    imgShare: '分享',
+    imgCopy: '复制图片',
+    imgCopied: '已复制到剪贴板',
+    imgCopyFailed: '浏览器不给复制，改用「在文件夹中显示」吧',
+    imgReveal: '在文件夹中显示',
+    imgRevealFailed: '没能打开文件夹，图在这儿：',
+    imgClose: '好',
     disclaimer: '相信科学，仅供娱乐参考。',
     failed: '没抽成',
     sealMark: '封',
@@ -123,6 +152,34 @@ const TEXT = {
     zyLoseLater: 'Later',
     zyTileEmpty: 'nothing here',
     zyLegend: 'Three of the nine hide a 「吉」. Find all three within five taps.',
+    imgTitle: 'Illustration',
+    imgHintOff: 'Want a picture for this slip? Turn on an image provider in settings and paste your own key.',
+    imgLocalGen: 'Save a paper card',
+    imgLocalBusy: 'Writing…',
+    imgLocalAgain: 'Save another',
+    imgLocalNote: 'AI painting is off, so this is drawn locally: a gold cloud scroll with the verse and grade only.',
+    imgLocalFailed: 'Could not draw it: ',
+    imgKeyLabel: 'Image API key',
+    imgHintKeyOnly: 'Paste the key here and the provider is matched automatically from its shape.',
+    imgHintSettings: 'Pick an image provider and paste your key in settings (it is matched automatically). The paper card works without any key.',
+    imgKeySave: 'Save',
+    imgKeySaved: 'Saved — it will not be shown again',
+    imgKeyRemembered: 'Remembered: ',
+    imgGen: 'Paint one',
+    imgGenBusy: 'Painting…',
+    imgAgain: 'Paint another',
+    imgSavedTo: 'Saved to',
+    imgSaveFailed: 'Painted, but could not save to the folder: ',
+    imgFailed: 'Did not work: ',
+    imgDetour: 'Fell back to: ',
+    imgDoneTitle: 'Done',
+    imgShare: 'Share',
+    imgCopy: 'Copy image',
+    imgCopied: 'Copied to clipboard',
+    imgCopyFailed: 'The browser refused to copy — try "Show in folder"',
+    imgReveal: 'Show in folder',
+    imgRevealFailed: 'Could not open the folder — the file is here: ',
+    imgClose: 'OK',
     disclaimer: 'For fun only. Nothing here predicts anything.',
     failed: 'Draw failed',
     sealMark: 'sealed',
@@ -266,6 +323,11 @@ export default {
             bgStarted = false; // 取不到就算了，下次再试
           }
         };
+
+        /*
+         * 配图状态：图本身只在内存里（文件已经由服务端存好），面板重绘时不会闪没。
+         */
+        let imageState = { url: null, blob: null, savedPath: null, saveError: null, busy: false, error: null, keySaved: false, note: null };
 
         let snapshot = null;
         /** 上一次渲染是不是「刚抽出来」——用来只在翻开那一刻挂动画类。 */
@@ -439,7 +501,354 @@ export default {
             actions.append(back);
           }
           card.append(actions);
+          const imageBox = renderImageArea(s);
+          if (imageBox) card.append(imageBox);
           return card;
+        };
+
+        /**
+         * 在本地画一张卷轴签纸：米色纸底 + 四角云纹 + 上下金线 + 竖排签文 + 档位烙印 + 落款。
+         *
+         * 只用 canvas，不联网；云纹取自包内 assets/cloud-*.png（已经按透明底打包）。
+         * 返回 { blob, base64, mime }，交给服务端存盘，同时给面板显示。
+         */
+        const drawPaperCard = async (s) => {
+          /** 带步骤名的失败：面板上会显示「画不出来：<步骤> <原因>」。 */
+          const fail = (step, err) => {
+            const name = err && err.name ? err.name + ': ' : '';
+            const detail = err && err.message ? err.message : String(err);
+            const where = err && typeof err.stack === 'string'
+              ? (err.stack.split('\n')[1] || '').trim().slice(0, 120)
+              : '';
+            throw new Error(step + ' · ' + name + detail + (where ? ' @ ' + where : ''));
+          };
+
+          let canvas;
+          let g;
+          try {
+            canvas = document.createElement('canvas');
+            if (!canvas || typeof canvas.getContext !== 'function') throw new Error('没有 canvas 元素');
+            canvas.width = 900;
+            canvas.height = 1350;
+            g = canvas.getContext('2d');
+            if (!g) throw new Error('拿不到 2d 上下文');
+          } catch (err) {
+            fail('画布', err);
+          }
+
+          const W = canvas.width;
+          const H = canvas.height;
+
+          try {
+            // 纸底：暖米色，竖向三段
+            const paper = g.createLinearGradient(0, 0, 0, H);
+            paper.addColorStop(0, '#f6ecd8');
+            paper.addColorStop(0.5, '#f1e4cb');
+            paper.addColorStop(1, '#ead9ba');
+            g.fillStyle = paper;
+            g.fillRect(0, 0, W, H);
+
+            // 上下两条金线（卷轴的轴）
+            g.strokeStyle = 'rgba(184, 140, 62, 0.75)';
+            g.lineWidth = 3;
+            for (const y of [120, H - 120]) {
+              g.beginPath();
+              g.moveTo(90, y);
+              g.lineTo(W - 90, y);
+              g.stroke();
+            }
+          } catch (err) {
+            fail('纸底', err);
+          }
+
+          // 四角云纹：取包里的 cloud-1..4，画不上就算了，绝不因此失败
+          try {
+            const place = [
+              [70, 70, 300],
+              [W - 370, 40, 270],
+              [50, H - 350, 270],
+              [W - 360, H - 340, 300],
+            ];
+            for (let i = 1; i <= 4; i += 1) {
+              try {
+                const blob = await ctx.invokeBinary('cloud', [i]);
+                if (!blob || !blob.size) continue;
+                const url = window.URL.createObjectURL(blob);
+                const img = new Image();
+                img.src = url;
+                await new Promise((resolve) => {
+                  if (img.decode) {
+                    img.decode().then(resolve, resolve);
+                  } else {
+                    img.onload = resolve;
+                    img.onerror = resolve;
+                  }
+                });
+                if (img.naturalWidth > 0) {
+                  const [x, y, size] = place[i - 1];
+                  g.globalAlpha = 0.22;
+                  g.drawImage(img, x, y, size, size);
+                  g.globalAlpha = 1;
+                }
+                window.URL.revokeObjectURL(url);
+              } catch {
+                // 这一朵取不到就跳过
+              }
+            }
+          } catch {
+            // 云纹整块失败也不影响正文
+          }
+
+          try {
+            // 右上角朱红方印：档位两字竖排
+            g.save();
+            g.translate(W - 150, 195);
+            g.rotate(-0.06);
+            g.fillStyle = 'rgba(178, 48, 40, 0.85)';
+            g.fillRect(-62, -62, 124, 124);
+            g.fillStyle = '#f8efe0';
+            g.font = '600 54px "Songti SC", "SimSun", serif';
+            g.textAlign = 'center';
+            g.textBaseline = 'middle';
+            const seal = Array.from(String(s.sign.tierLabel || '').slice(0, 2));
+            if (seal[0]) g.fillText(seal[0], 0, -26);
+            if (seal[1]) g.fillText(seal[1], 0, 30);
+            g.restore();
+          } catch (err) {
+            fail('印章', err);
+          }
+
+          try {
+            // 竖排签文
+            const verse = String(s.sign.poem || s.written || '');
+            const chars = Array.from(verse.replace(/[，。、；：！？]/g, ''));
+            const fontSize = chars.length > 12 ? 62 : 70;
+            g.fillStyle = '#2f2a22';
+            g.font = '500 ' + fontSize + 'px "KaiTi", "STKaiti", "Songti SC", serif';
+            g.textAlign = 'center';
+            g.textBaseline = 'top';
+            const lineGap = fontSize * 1.25;
+            for (let i = 0; i < chars.length; i += 1) {
+              g.fillText(chars[i], W / 2, 300 + i * lineGap);
+            }
+
+            // 档位与分数、落款、免责
+            g.textBaseline = 'alphabetic';
+            g.fillStyle = 'rgba(120, 92, 44, 0.95)';
+            g.font = '500 40px "KaiTi", "STKaiti", serif';
+            g.fillText('第 ' + s.sign.lot + ' 签　' + s.sign.tierLabel + '　' + s.sign.score + ' 分', W / 2, H - 210);
+
+            g.fillStyle = 'rgba(120, 92, 44, 0.75)';
+            g.font = '400 30px "KaiTi", "STKaiti", serif';
+            g.fillText(s.date + '　奶糖_net', W / 2, H - 160);
+
+            g.fillStyle = 'rgba(120, 92, 44, 0.5)';
+            g.font = '400 24px "KaiTi", "STKaiti", serif';
+            g.fillText(T.disclaimer, W / 2, H - 105);
+          } catch (err) {
+            fail('排版', err);
+          }
+
+          let dataUrl;
+          try {
+            dataUrl = canvas.toDataURL('image/png');
+            if (typeof dataUrl !== 'string' || dataUrl.indexOf('base64,') < 0) {
+              throw new Error('导出结果不是图片数据');
+            }
+          } catch (err) {
+            fail('导图', err);
+          }
+
+          const base64 = dataUrl.slice(dataUrl.indexOf('base64,') + 7);
+          // 剪贴板需要 Blob：用 fetch 把 data URL 转回来，失败也不影响保存与显示
+          let blob = null;
+          try {
+            blob = await (await fetch(dataUrl)).blob();
+          } catch {
+            blob = null;
+          }
+          return { dataUrl, blob, base64, mime: 'image/png' };
+        };
+
+        /**
+         * 配图区。AI 就绪就给「生一张配图」；否则给「存一张签纸图」（本地卷轴）。
+         */
+        const renderImageArea = (s) => {
+          /**
+           * 生成完的弹窗：先看图，再决定要不要分享。
+           * 「复制图片」走浏览器剪贴板（本地操作，不上传）；「在文件夹中显示」交给服务端定位文件。
+           */
+          const showShareDialog = () => {
+            const layer = el('div', 'om-more');
+            layer.tabIndex = -1;
+            const card = el('div', 'om-more-card om-share-card');
+            card.append(el('p', 'om-more-title', T.imgDoneTitle));
+
+            if (imageState.url) {
+              const frame = el('div', 'om-image-frame');
+              const img = el('img', 'om-image');
+              img.src = imageState.url;
+              img.alt = '';
+              frame.append(img);
+              card.append(frame);
+            }
+            if (imageState.savedPath) {
+              card.append(el('p', 'om-image-note', T.imgSavedTo + '  ' + imageState.savedPath));
+            }
+            if (imageState.note) card.append(el('p', 'om-image-note', T.imgDetour + imageState.note));
+
+            const status = el('p', 'om-image-note', '');
+            const row = el('div', 'om-dialog-actions');
+
+            const copy = el('button', 'om-btn om-btn-primary', T.imgCopy);
+            copy.type = 'button';
+            copy.addEventListener('click', async () => {
+              try {
+                const blob = imageState.blob;
+                if (!blob || !navigator.clipboard || !window.ClipboardItem) throw new Error('no clipboard');
+                await navigator.clipboard.write([new window.ClipboardItem({ [blob.type]: blob })]);
+                status.textContent = T.imgCopied;
+              } catch {
+                status.textContent = T.imgCopyFailed;
+              }
+            }, { signal: ctx.signal });
+
+            const reveal = el('button', 'om-btn', T.imgReveal);
+            reveal.type = 'button';
+            reveal.addEventListener('click', async () => {
+              try {
+                const out = await ctx.invoke('revealImage', []);
+                if (!out || !out.opened) {
+                  status.textContent = T.imgRevealFailed + (out && out.path ? out.path : '');
+                }
+              } catch (err) {
+                status.textContent = T.imgRevealFailed + (err && err.message ? err.message : String(err));
+              }
+            }, { signal: ctx.signal });
+
+            const close = el('button', 'om-btn', T.imgClose);
+            close.type = 'button';
+            close.addEventListener('click', () => {
+              if (typeof layer.remove === 'function') layer.remove();
+            }, { signal: ctx.signal });
+
+            row.append(copy, reveal, close);
+            card.append(row, status);
+            layer.append(card);
+            layer.addEventListener('keydown', (event) => {
+              if (event && event.key === 'Escape' && typeof layer.remove === 'function') layer.remove();
+            }, { signal: ctx.signal });
+            shell.append(layer);
+            if (typeof layer.focus === 'function') layer.focus();
+          };
+
+          const info = s.image || { provider: 'off', ready: false, hasKey: false };
+          const aiOn = info.provider !== 'off' && info.hasKey;
+
+          const box = el('div', 'om-image-area');
+          box.append(el('p', 'om-image-title', T.imgTitle));
+
+          /*
+           * 本地卷轴：AI 关着、或者供应商开了但还没绑 key，都走这条。
+           * 纯 canvas 渲染，不联网、不花钱，产出的图同样存进用户文件夹。
+           */
+          if (!aiOn) {
+            if (imageState.url) {
+              const frame = el('div', 'om-image-frame');
+              const img = el('img', 'om-image');
+              img.src = imageState.url;
+              img.alt = '';
+              frame.append(img);
+              box.append(frame);
+            }
+            box.append(el('p', 'om-image-note', T.imgLocalNote));
+            if (imageState.savedPath) box.append(el('p', 'om-image-note', T.imgSavedTo + '  ' + imageState.savedPath));
+            if (imageState.error) box.append(el('p', 'om-err', T.imgLocalFailed + imageState.error));
+
+            const localButton = el('button', 'om-btn om-btn-sm', imageState.url ? T.imgLocalAgain : T.imgLocalGen);
+            localButton.type = 'button';
+            localButton.addEventListener('click', async () => {
+              localButton.disabled = true;
+              localButton.textContent = T.imgLocalBusy;
+              imageState = Object.assign({}, imageState, { error: null, note: null });
+              try {
+                const drawn = await drawPaperCard(s);
+                const saved = await ctx.invoke('saveLocalImage', [s.date, drawn.base64, drawn.mime]);
+                imageState = Object.assign({}, imageState, {
+                  url: drawn.dataUrl,
+                  blob: drawn.blob,
+                  savedPath: saved && saved.savedPath ? saved.savedPath : null,
+                  saveError: saved ? saved.saveError : null,
+                });
+              } catch (err) {
+                imageState = Object.assign({}, imageState, { error: err && err.message ? err.message : String(err) });
+              } finally {
+                render();
+                if (imageState.url) showShareDialog();
+              }
+            }, { signal: ctx.signal });
+            box.append(localButton);
+
+            // key 统一在设置里填；这里只指路，不再重复一个输入框
+            if (info.provider === 'off') box.append(el('p', 'om-image-note', T.imgHintSettings));
+            return box;
+          }
+
+          const generate = async (button) => {
+            imageState = Object.assign({}, imageState, { busy: true, error: null, note: null });
+            if (button) {
+              button.disabled = true;
+              button.textContent = T.imgGenBusy;
+            }
+            try {
+              const meta = await ctx.invoke('image', [s.date]);
+              if (ctx.invokeBinary) {
+                const blob = await ctx.invokeBinary('imageFile');
+                if (blob && /^image\//.test(blob.type ?? '')) {
+                  if (imageState.url) window.URL.revokeObjectURL(imageState.url);
+                  const url = window.URL.createObjectURL(blob);
+                  if (ctx.signal) ctx.signal.addEventListener('abort', () => window.URL.revokeObjectURL(url), { once: true });
+                  imageState = Object.assign({}, imageState, {
+                    url,
+                    blob,
+                    savedPath: meta && meta.savedPath ? meta.savedPath : null,
+                    saveError: meta ? meta.saveError : null,
+                    // 服务端兜底过（换了地址或模型）才有这句：让人知道图是从哪儿出来的
+                    note: meta && meta.note ? meta.note : null,
+                  });
+                }
+              }
+            } catch (err) {
+              imageState = Object.assign({}, imageState, { error: err && err.message ? err.message : String(err) });
+            } finally {
+              imageState = Object.assign({}, imageState, { busy: false });
+              render();
+              if (imageState.url) showShareDialog();
+            }
+          };
+
+
+          if (imageState.url) {
+            const frame = el('div', 'om-image-frame');
+            const img = el('img', 'om-image');
+            img.src = imageState.url;
+            img.alt = '';
+            frame.append(img);
+            box.append(frame);
+          }
+          if (imageState.savedPath) {
+            box.append(el('p', 'om-image-note', T.imgSavedTo + '  ' + imageState.savedPath));
+          } else if (imageState.saveError) {
+            box.append(el('p', 'om-err', T.imgSaveFailed + imageState.saveError));
+          }
+          if (imageState.note) box.append(el('p', 'om-image-note', T.imgDetour + imageState.note));
+          if (imageState.error) box.append(el('p', 'om-err', T.imgFailed + imageState.error));
+
+          const button = el('button', 'om-btn om-btn-sm', imageState.url ? T.imgAgain : T.imgGen);
+          button.type = 'button';
+          button.addEventListener('click', () => void generate(button), { signal: ctx.signal });
+          box.append(button);
+          return box;
         };
 
         const renderChips = (s) => {

@@ -3,6 +3,7 @@ import type { Language } from 'cortico/core/language.ts';
 import {
   FONT_LABELS,
   FONT_OPTIONS_KIND,
+  IMAGE_OPTIONS_KIND,
   OMIKUJI_DEFAULTS,
   WORDING_OPTIONS_KIND,
   type OmikujiConfigSection,
@@ -10,6 +11,7 @@ import {
 } from './config.ts';
 import { loadSignContent } from './content.ts';
 import { OMIKUJI_TOOL_DECLS, OmikujiWorld } from './world.ts';
+import { IMAGE_PROVIDERS } from './imageapi.ts';
 import { resolvePackageDir } from './assets.ts';
 
 export const OMIKUJI: WorldDefinition<OmikujiConfigSection> = {
@@ -18,6 +20,13 @@ export const OMIKUJI: WorldDefinition<OmikujiConfigSection> = {
   defaults: () => ({ ...OMIKUJI_DEFAULTS }),
   configOptions: (kind: string, language: Language) => {
     const chinese = language === 'zh' || language === 'zh-Hant';
+    if (kind === IMAGE_OPTIONS_KIND) {
+      const items = [
+        { value: 'off', label: chinese ? '关闭（默认）' : 'Off (default)' },
+        ...IMAGE_PROVIDERS.map((preset) => ({ value: preset.id, label: preset.label[chinese ? 'zh' : 'en'] })),
+      ];
+      return items;
+    }
     if (kind === FONT_OPTIONS_KIND) {
       return (Object.keys(FONT_LABELS) as TextFont[]).map((font) => ({
         value: font,
@@ -44,6 +53,8 @@ export const OMIKUJI: WorldDefinition<OmikujiConfigSection> = {
       // 媒体与签库都在本包内，路径必须由本模块位置反推（见 assets.ts）。
       packageDir: resolvePackageDir(ctx.packageDir),
       content: loadSignContent(),
+      // 生图 key 存在配置里（用户填一次就一直记得）；不用 .env，避免两套来源打架
+      persist: (patch) => ctx.persist(patch),
     }),
   describe: {
     tools: describeTools(OMIKUJI_TOOL_DECLS, {

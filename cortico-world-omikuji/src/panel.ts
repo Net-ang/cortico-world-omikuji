@@ -8,8 +8,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDateIso, type DailySign, type WordingMode } from './daily.ts';
-import { readDayRecord } from './daysalt.ts';
+import { readDayRecord, readDayRecords } from './daysalt.ts';
 import { isBadTier, readHuaji, recordHuaji } from './huaji.ts';
+import { bumpHuaji, readStats, type OmikujiStats } from './stats.ts';
 import { readWordingMonth } from './wording.ts';
 
 /** 本页内的面板 id，`[a-z0-9-]`，不带 World 前缀。 */
@@ -189,6 +190,10 @@ export interface PanelSnapshot {
   huaji: boolean;
   /** 今天在最前，往前七天。 */
   recent: PanelDay[];
+  /** 只记数字的统计（不含任何签文）：抽过几天、化吉几次、连续几天。 */
+  stats: OmikujiStats;
+  /** 生图状态：没开 / 开了但没填 key / 就绪；keyHint 是脱敏后的提示。 */
+  image: { provider: string; ready: boolean; hasKey: boolean; keyHint: string };
 }
 
 export interface PanelDeps {
@@ -203,6 +208,40 @@ export interface PanelDeps {
   drawFor(date: string): DailySign;
   /** 面板字体。 */
   text: PanelText;
+  /** 生图能力。`provider === 'off'` 表示用户没开，面板据此不显示按钮。 */
+  image?: PanelImageDeps;
+}
+
+/** 面板能用的生图能力；实现放在 world.ts，这里只约定形状。 */
+export interface PanelImageDeps {
+  provider: string;
+  baseUrl: string;
+  model: string;
+  /** 这一家的 key 填了没有。 */
+  hasKey(): boolean;
+  /** 脱敏后的 key 提示（如 sk-…abcd），给面板确认「填的是哪把」。 */
+  keyHint(): string;
+  /** 把 key 写进部署 .env（不回显、不落配置）。 */
+  saveKey(key: string): void;
+  /**
+   * 生成一张图：调接口 → 存到用户的文件夹（同日覆盖）→ 字节留一份在内存给面板显示。
+   * 返回落盘结果，保存失败不算生图失败（图仍然能看）。
+   */
+  generate(date: string): Promise<{
+    bytes: Buffer;
+    mime: string;
+    savedPath: string | null;
+    saveError: string | null;
+    dir: string;
+    /** 走了兜底才有：这次实际用的是哪个地址、哪个模型，以及为什么换。 */
+    note: string | null;
+  }>;
+  /** 最近生成的那张（只在内存里，重启即消失）。 */
+  lastImage(): { date: string; bytes: Buffer; mime: string } | null;
+  /** 在文件管理器里选中刚存下的那张图；返回是否成功发起。 */
+  reveal(): { opened: boolean; path: string | null };
+  /** 保存一张「本地画的」图（客户端 canvas 生成的 base64），走同一套目录与命名。 */
+  saveLocal(date: string, bytes: Buffer, mime: string): { savedPath: string | null; saveError: string | null; dir: string };
 }
 
 /** 面板的字体选择；字号与字重由 CSS 定，不随配置走。 */
@@ -321,8 +360,10 @@ export function panelSnapshot(deps: PanelDeps, wanted?: string): PanelSnapshot {
     return deps.mode === 'pet' && typeof record?.reading === 'string' && record.reading.length > 0 ? record.reading : null;
   };
 
+  // 一次读整张表：快照要连着查今天与往前七天，逐天读会把同一个文件读十几遍
+  const records = readDayRecords(deps.dataDir);
   /** 这一天的记录：抽的或补录的；没有就是 null。 */
-  const recordOn = (day: string) => readDayRecord(deps.dataDir, day);
+  const recordOn = (day: string) => records[day] ?? null;
   /**
    * 这一天定下来没有。
    *
@@ -365,6 +406,15 @@ export function panelSnapshot(deps: PanelDeps, wanted?: string): PanelSnapshot {
         written: writtenOn(day),
       };
     }),
+    /** 只记数字：抽过几天、化吉几次、连续几天，以及几个关键档位各命中过几次 */
+    stats: readStats(deps.dataDir),
+    /** 生图：没开就不显示按钮；开了没填 key 就先提示填 key */
+    image: {
+      provider: deps.image?.provider ?? 'off',
+      hasKey: deps.image?.hasKey() ?? false,
+      ready: (deps.image?.provider ?? 'off') !== 'off' && (deps.image?.hasKey() ?? false),
+      keyHint: deps.image?.keyHint() ?? '',
+    },
   };
 }
 
@@ -418,6 +468,9 @@ let missingDrawVideoReported = false;
  * - `draw` 才是抽签——它会给那一天摇一个真随机的盐并落盘。
  * - `video` / `background` / `avatar` 把包内素材流式送出去；文件不在时回 `{ absent: true }`。
  *
+ * 生图相关（与日期无关的先处理，避免入参被当作日期校验）：
+ * - `imageKey` 保存 key（入参是 key 本身，会按格式自动匹配供应商并写进配置）。
+ *
  * `huaji` 这一页（凶签才有意义）：
  * - `status` 只读：这一天的档位、是否凶签、是否已经化吉。
  * - `win` 记账：小游戏通关时调用，**不限次数**，重复调用不会覆盖第一次通关的时间。
@@ -453,6 +506,22 @@ export async function panelInvoke(
     return panelCloud(deps, index) ?? { absent: true };
   }
 
+  /*
+   * 生图这一组只属于「今日一签」这一页；其他页调它们一律当作没有这个方法，
+   * 免得哪天把面板接错地方也能画出图来。
+   */
+  const imageMethod = method === 'imageKey' || method === 'image' || method === 'imageFile'
+    || method === 'saveLocalImage' || method === 'revealImage';
+  if (imageMethod && panel !== PANEL_ID) throw new Error(`没有这个方法：${method}`);
+
+  if (method === 'imageKey') {
+    if (!deps.image) throw new Error('生图未开启');
+    const key = args[0];
+    if (typeof key !== 'string' || key.trim().length === 0) throw new TypeError('key 必须是非空字符串');
+    deps.image.saveKey(key);
+    return { saved: true, provider: deps.image.provider, hasKey: deps.image.hasKey(), keyHint: deps.image.keyHint() };
+  }
+
   const wanted = args[0];
   if (wanted !== undefined && typeof wanted !== 'string') throw new TypeError('日期必须是字符串');
   if (wanted !== undefined && !isDateIso(wanted)) throw new RangeError(`not a calendar date: ${wanted}`);
@@ -460,6 +529,43 @@ export async function panelInvoke(
   // 未来的日子还没有签：面板同样不给看、也不给抽
   if (date > deps.today) {
     throw new RangeError(`${date} 还没到，不能看也不能抽（今天是 ${deps.today}）。`);
+  }
+
+  if (method === 'image') {
+    if (!deps.image) throw new Error('生图未开启');
+    if (deps.image.provider === 'off') throw new Error('还没有选生图供应商');
+    if (!deps.image.hasKey()) throw new Error('还没有填这一家的 key');
+    const out = await deps.image.generate(date);
+    // 只回元信息；图本身用 imageFile 取，避免把几百 KB 的 JSON 塞进这一条
+    return {
+      date,
+      bytes: out.bytes.length,
+      mime: out.mime,
+      savedPath: out.savedPath,
+      saveError: out.saveError,
+      dir: out.dir,
+      // 兜底过才非 null：面板据此多显示一行「这次实际用的是哪儿」
+      note: out.note ?? null,
+    };
+  }
+  if (method === 'saveLocalImage') {
+    if (!deps.image) throw new Error('面板未接入生图能力');
+    const base64 = args[0];
+    if (typeof base64 !== 'string' || base64.length < 64) throw new TypeError('图像数据不对');
+    if (base64.length > 12_000_000) throw new RangeError('图像太大（超过约 9MB），不收');
+    const mime = typeof args[1] === 'string' && args[1].startsWith('image/') ? args[1] : 'image/png';
+    const bytes = Buffer.from(base64, 'base64');
+    if (bytes.length === 0) throw new TypeError('图像数据是空的');
+    return deps.image.saveLocal(date, bytes, mime);
+  }
+  if (method === 'revealImage') {
+    if (!deps.image) throw new Error('生图未开启');
+    return deps.image.reveal();
+  }
+  if (method === 'imageFile') {
+    const image = deps.image?.lastImage() ?? null;
+    if (!image) return { absent: true };
+    return { $binary: { mime: image.mime, base64: image.bytes.toString('base64') } };
   }
 
   if (panel === HUAJI_PANEL_ID) {
@@ -471,6 +577,7 @@ export async function panelInvoke(
       }
       // 只给「已定下来的凶签」记账：没抽的、不凶的日子想玩就玩，但不往主面板挂标签
       if (!huajiStatus(deps, date).bad) return huajiStatus(deps, date);
+      if (readHuaji(deps.dataDir, date) === null) bumpHuaji(deps.dataDir);
       recordHuaji(deps.dataDir, date, new Date().toISOString(), Math.round(tries ?? 1));
       return huajiStatus(deps, date);
     }

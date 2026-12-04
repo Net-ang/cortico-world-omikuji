@@ -128,6 +128,20 @@ export function baseStarsFor(tier: SignTier): number {
 }
 
 /**
+ * 同一档位里按「日期序号」轮转取一句，而不是纯随机取一句。
+ *
+ * 为什么：档位由分数决定，同一档位会被反复抽到；纯随机取的时候，
+ * 十几次里必然撞见同一句签，读起来就像没换过。轮转之后，连续两天落在同一档位
+ * 必然换一句（顺序由本机盐决定，所以不同机器的顺序不同；同一天同机仍然恒定）。
+ */
+function rotatePick<T>(items: readonly T[], salt: string, tag: string, dateIso: string): T {
+  const offset = Number(seedFromText(`${salt}|${tag}`) % BigInt(items.length));
+  const daySerial = Math.floor(Date.parse(`${dateIso}T00:00:00Z`) / 86_400_000);
+  const index = (((offset + daySerial) % items.length) + items.length) % items.length;
+  return items[index]!;
+}
+
+/**
  * 抽这一天。
  *
  * 取数顺序是约定的一部分：分数、签号、签文、解语、幸运色、宜、忌、意象、详批、六项星级、
@@ -138,8 +152,11 @@ export function drawSign(dateIso: string, salt: string, content: SignContent): D
   const score = rng.int(SCORE_MAX + 1);
   const lot = rng.int(LOT_MAX) + 1;
   const tier = tierForScore(score, content);
-  const poem = rng.pick(tier.poems);
-  const gloss = rng.pick(tier.glosses);
+  // 签文与解语：按日期轮转（先消耗一次随机数，保持整条流的位置不变）
+  rng.int(tier.poems.length);
+  const poem = rotatePick(tier.poems, salt, 'poem', dateIso);
+  rng.int(tier.glosses.length);
+  const gloss = rotatePick(tier.glosses, salt, 'gloss', dateIso);
   const color = rng.pick(content.colors);
   const yi = rng.pick(content.yi);
   let ji = rng.pick(content.ji);
@@ -147,7 +164,8 @@ export function drawSign(dateIso: string, salt: string, content: SignContent): D
     ji = rng.pick(content.ji);
   }
   const images = pickDistinct(rng, content.images, 3);
-  const reading = rng.pick(tier.readings);
+  rng.int(tier.readings.length);
+  const reading = rotatePick(tier.readings, salt, 'reading', dateIso);
 
   // 星级：档位定基线，每项再上下浮动一颗，所以同档不同天也会不一样
   const base = baseStarsFor(tier);
@@ -246,9 +264,15 @@ export const ENV_HINT =
  * pet 模式的回执：只给事实与约束，不给成句。
  *
  * 签文和解签都由它写：星级、宜忌、幸运这些数字照给，句子留给它自己。
+ *
+ * `recentVerses` 是最近几天它已经写过的签文——写进去，它才不会天天用同一个句式。
+ * 这一条是「重复性太高」的对症药：模型不知道自己前天写过什么，光说「别重复」没用。
  */
-export function formatBrief(sign: DailySign): string {
+export function formatBrief(sign: DailySign, recentVerses: readonly string[] = []): string {
   const stars = sign.stars.map((star) => `${star.label}${star.stars}★`).join('、');
+  const recent = recentVerses.length
+    ? `最近几天你写过的签文（不要重复，也不要只换一两个字）：${recentVerses.map((verse, i) => `${i + 1}. ${verse}`).join('　')}`
+    : '';
   return [
     `精灵日签 · ${sign.date}`,
     `第 ${sign.lot} 签 · ${sign.tierLabel} · ${sign.score} 分`,
@@ -258,9 +282,12 @@ export function formatBrief(sign: DailySign): string {
     `运势：${stars}（1–5 星）`,
     `宜${sign.yi}；忌${sign.ji}；幸运物${sign.luckyItem}，数字 ${sign.luckyNumber}，方位${sign.luckyDirection}`,
     `可用的意象（挑一两个，不用也不必全用）：${sign.images.join('、')}`,
-    '签文怎么写：两句，一共 14–18 字；不作断言，不写「必然」「一定会」「注定」；读起来像随口说的话，不像通告。',
-    '解签怎么写：两三句、40–120 字，说清这一天该怎么过——落在能做和别做的事上，别复述星级数字，也别把它写成预言。',
+    '签文的笔法：两句，一共 14–18 字；半文半白，用意象说话（舟、灯、雨、檐、茶、雁、阶、帚、砚、雪、钟这类），不要主谓齐全的大白话，不要「今天你要……」「别急」这种口气，不要网络腔。',
+    '分寸示例：写「檐雨连三日，炉心自养温。」，不要写「今天别出门，在家待着就行。」',
+    '解签的笔法：两三句、40–120 字，口气近于书信；说清这一日该怎么过（宜做什么、不宜做什么），可引半句旧诗或化用，但不要复述星级数字、不要写成预言、不要罗列家务琐事。',
+    '两份都要短、要留白。宁可少说一句，也不要凑字数。',
     '语气的底线：这一签只当玩笑话，凶档也不许吓人、不许劝人改计划。免责那句话界面上一直摆着，别在每句回话后面再带一遍。',
+    ...(recent ? [recent] : []),
     '写完调用 omikuji_record，把 text（签文）和 reading（解签）一起交上来——之后同一天再取，返回的就是你写下的那份。',
   ].join('\n');
 }

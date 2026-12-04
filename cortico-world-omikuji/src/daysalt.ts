@@ -66,6 +66,21 @@ export function readDaySalt(dataDir: string, date: string): string | null {
   return typeof record?.salt === 'string' && record.salt.length > 0 ? record.salt : null;
 }
 
+/**
+ * 只读：一次把整张表读出来，供一次要查很多天的调用方（比如面板快照）复用。
+ * 之前每天调用 readDayRecord 都把整个 JSON 读一遍解析一遍，七天下来是十几次读盘。
+ */
+export function readDayRecords(dataDir: string): Record<string, { salt: string; source: 'draw' | 'fallback' }> {
+  const store = readStore(dataDir);
+  const out: Record<string, { salt: string; source: 'draw' | 'fallback' }> = {};
+  for (const [date, record] of Object.entries(store)) {
+    if (typeof record?.salt === 'string' && record.salt.length > 0) {
+      out[date] = { salt: record.salt, source: record.source === 'fallback' ? 'fallback' : 'draw' };
+    }
+  }
+  return out;
+}
+
 /** 只读：这一天的盐与它的来路（老记录没有 `source`，按「当天抽的」看待）。 */
 export function readDayRecord(dataDir: string, date: string): { salt: string; source: 'draw' | 'fallback' } | null {
   const record = readStore(dataDir)[date];

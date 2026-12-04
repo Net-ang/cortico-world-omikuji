@@ -23,6 +23,18 @@ export interface WordingRecord {
 
 type WordingMonth = Record<string, WordingRecord>;
 
+/**
+ * 保留窗口：和日签一致，只留最近七天。
+ * 桌宠写下的句子也不该一直躺在磁盘里——「过去的事无可挽回」对签文一样成立。
+ */
+const RETENTION_DAYS = 7;
+
+/** `date` 往前 `n` 天（含当天）。 */
+function daysBefore(date: string, n: number): string[] {
+  const base = Date.parse(`${date}T00:00:00Z`);
+  return Array.from({ length: n }, (_, i) => new Date(base - i * 86_400_000).toISOString().slice(0, 10));
+}
+
 export function wordingFilePath(dataDir: string, dateIso: string): string {
   return join(dataDir, `${WORDING_FILE_PREFIX}${dateIso.slice(0, 7)}.json`);
 }
@@ -73,10 +85,22 @@ export function saveWording(
   const record: WordingRecord = { text: verse, ...(gloss ? { reading: gloss } : {}), createdAt: nowIso };
   month[dateIso] = record;
 
+  /*
+   * 写入时顺手裁掉七天前的记录：保留期与日签同一个概念，不另设第二套。
+   * 锚点取「这个月文件里最新的日期」，而不是本次写入的日期——
+   * 否则桌宠补写一个较早的日期时，会把最近的记录一起裁掉。
+   */
+  const anchor = [dateIso, ...Object.keys(month)].sort().at(-1)!;
+  const window = new Set(daysBefore(anchor, RETENTION_DAYS));
+  const pruned: WordingMonth = {};
+  for (const [day, kept] of Object.entries(month)) {
+    if (window.has(day)) pruned[day] = kept;
+  }
+
   mkdirSync(dataDir, { recursive: true });
   const target = wordingFilePath(dataDir, dateIso);
   const staging = `${target}.${process.pid}.tmp`;
-  writeFileSync(staging, `${JSON.stringify(month, null, 2)}\n`, 'utf8');
+  writeFileSync(staging, `${JSON.stringify(pruned, null, 2)}\n`, 'utf8');
   renameSync(staging, target);
   return { record, kept: false };
 }

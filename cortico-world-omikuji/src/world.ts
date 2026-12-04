@@ -18,6 +18,17 @@ import { ensureSalt } from './salt.ts';
 import { lockFallbackDays, materializeDaySalt, readDayRecord } from './daysalt.ts';
 import { markReminded, remindedDate } from './remind.ts';
 import { markSettled, settledDate } from './settle.ts';
+import { bumpDraw } from './stats.ts';
+import {
+  buildPrompt,
+  defaultSaveDir,
+  detectProvider,
+  generateImage,
+  presetOf as imagePresetOf,
+  revealInFolder,
+  saveImage,
+  type ImageProvider,
+} from './imageapi.ts';
 import { daysBefore } from './daysalt.ts';
 import { readWording, saveWording } from './wording.ts';
 import { HUAJI_PANEL_ID, panelInvoke, PANEL_ID, type PanelDeps, type PanelText } from './panel.ts';
@@ -92,6 +103,9 @@ export interface OmikujiWorldOptions {
   /** 包目录：面板的抽签动画素材在包内。 */
   packageDir: string;
   content: SignContent;
+  /** 把配置改动写回 `worlds.omikuji`（生图 key 与自动匹配出来的供应商用它落盘）。 */
+  persist?: (patch: Partial<OmikujiConfigSection>) => void;
+
   /**
    * 取当前时间（带时区偏移的 ISO）。缺省按 `timezone` 读系统时钟。
    *
@@ -106,6 +120,15 @@ export class OmikujiWorld implements World {
   readonly #opts: OmikujiWorldOptions;
 
   #storedSalt: string | null = null;
+
+  /** 最近生成的那张图（只在内存里，重启即消失）。 */
+  #lastImage: { date: string; bytes: Buffer; mime: string } | null = null;
+
+  /** 最近一次落盘的路径，用来「在文件夹中显示」。 */
+  #lastSavedPath: string | null = null;
+
+  /** 生图在途标记：同一时刻只允许一次请求，避免连点花两份钱。 */
+  #imageInFlight = false;
 
   /** 挂载期间拿到的宿主句柄；提醒定时器要用它推事件。 */
   #host: WorldHost | null = null;
@@ -159,7 +182,7 @@ export class OmikujiWorld implements World {
           const footer = `（${sign.date} 已记下的那份。第 ${sign.lot} 签 · ${sign.tierLabel} · ${sign.score} 分）`;
           return stored.reading ? `${stored.text}\n\n${stored.reading}\n\n${footer}` : `${stored.text}\n\n${footer}`;
         }
-        return formatBrief(sign);
+        return formatBrief(sign, this.#recentVerses(sign.date, 7));
       },
     };
 
@@ -355,6 +378,27 @@ export class OmikujiWorld implements World {
     }
   }
 
+  /**
+   * 最近 n 天（不含 `before` 那天）它自己写过的签文，新的在前。
+   *
+   * 只给 pet 模式用：写进 brief，它才知道前几天用过什么句式，不至于天天翻同一句话。
+   * 读的是同一份 `omikuji-wording-*.json`，读不出来就当没有，不影响抽签。
+   */
+  #recentVerses(before: string, n: number): string[] {
+    const out: string[] = [];
+    const base = Date.parse(`${before}T00:00:00Z`);
+    for (let i = 1; i <= n; i += 1) {
+      const date = new Date(base - i * 86_400_000).toISOString().slice(0, 10);
+      try {
+        const record = readWording(this.#opts.dataDir, date);
+        if (record?.text) out.push(record.text);
+      } catch {
+        // 读不出来就跳过这一天
+      }
+    }
+    return out;
+  }
+
   /** 抽过的那天报分数：盐已落盘，这张签不会再变。 */
   #drawnNote(date: string): string {
     const sign = this.signFor(date);
@@ -434,7 +478,7 @@ export class OmikujiWorld implements World {
    */
   signFor(date?: string): DailySign {
     const target = this.#resolveDate(date);
-    return drawSign(target, this.#saltFor(target, { create: false }), this.#opts.content);
+    return drawSign(target, this.#saltFor(target, { create: false }).salt, this.#opts.content);
   }
 
   /**
@@ -445,7 +489,35 @@ export class OmikujiWorld implements World {
    */
   drawFor(date?: string): DailySign {
     const target = this.#resolveDate(date);
-    return drawSign(target, this.#saltFor(target, { create: true }), this.#opts.content);
+    const { salt, created } = this.#saltFor(target, { create: true });
+    const sign = drawSign(target, salt, this.#opts.content);
+    // 只有「真的摇了新盐」才算一次抽签：补录与回看都不计数
+    if (created) bumpDraw(this.#opts.dataDir, target, sign.tierId);
+    return sign;
+  }
+
+  /**
+   * 生图 key：**配置里优先，其次部署 .env**。
+   *
+   * 配置里的那份是明文的（用户自己填、看得见、换机也带走）；
+   * .env 那份是面板输入框写的，权限更紧。两处都留空就等于没绑。
+   */
+  #imageKey(): string {
+    // 唯一来源：配置里的 imageKey（设置页与面板输入框写的是同一处）
+    return (this.#opts.cfg.imageKey ?? '').trim();
+  }
+
+  /** 现读配置：生图供应商；`off` 表示没开。 */
+  imageProvider(): ImageProvider {
+    const value = this.#opts.cfg.imageProvider;
+    if (value === 'openai' || value === 'gemini' || value === 'qwen' || value === 'seedream') return value;
+    /*
+     * 没选供应商时，看设置里那把 key 能不能认出是哪一家：
+     * 认得出就自动采用（用户只贴了 key、没选供应商也能直接用），认不出就当没开——不瞎猜，
+     * 免得把请求发到错的服务上。
+     */
+    const detected = detectProvider((this.#opts.cfg.imageKey ?? '').trim());
+    return detected ?? 'off';
   }
 
   /** 现读配置：改了措辞模式或盐，下一次调用就生效。 */
@@ -463,6 +535,99 @@ export class OmikujiWorld implements World {
       signFor: (date: string) => this.signFor(date),
       drawFor: (date: string) => this.drawFor(date),
       text: this.#text(),
+      image: {
+        provider: this.imageProvider(),
+        baseUrl: (this.#opts.cfg.imageBaseUrl ?? '').trim(),
+        model: (this.#opts.cfg.imageModel ?? '').trim(),
+        hasKey: () => this.#imageKey().length > 0,
+        keyHint: () => {
+          const key = this.#imageKey();
+          if (!key) return '';
+          // 只露头尾几位，够确认「是不是我这把 key」，又不至于把 key 摆在屏幕上
+          return key.length <= 10 ? key.slice(0, 2) + '…' : key.slice(0, 3) + '…' + key.slice(-4);
+        },
+        saveKey: (key: string) => {
+          const trimmed = key.trim();
+          if (trimmed.length < 8) throw new Error('key 太短，看起来不像真的');
+          if (!this.#opts.persist) throw new Error('宿主没有提供写配置的接口');
+          /*
+           * 存 key 的同时把供应商定下来：手选过就用手的；没选就按 key 形状认，
+           * 认不出就明确拒绝——省得存下一个用不了的 key。
+           */
+          const chosen = this.#opts.cfg.imageProvider;
+          const explicit = chosen === 'openai' || chosen === 'gemini' || chosen === 'qwen' || chosen === 'seedream' ? chosen : null;
+          const detected = detectProvider(trimmed);
+          if (!explicit && !detected) {
+            throw new Error('这把 key 认不出是哪一家的，请在上面的「生图供应商」里手动选一个');
+          }
+          this.#opts.persist({ imageKey: trimmed, ...(explicit ? {} : { imageProvider: detected! }) });
+        },
+        generate: async (date: string) => {
+          const preset = imagePresetOf(this.imageProvider());
+          if (!preset) throw new Error('生图未开启');
+          if (this.#imageInFlight) throw new Error('上一张还在画，等它出来再说');
+          this.#imageInFlight = true;
+          try {
+          const apiKey = this.#imageKey();
+          const sign = this.signFor(date);
+          const prompt = buildPrompt({
+            tierLabel: sign.tierLabel,
+            tierId: sign.tierId,
+            poem: sign.poem,
+            images: sign.images,
+            date: sign.date,
+          });
+          const result = await generateImage({
+            provider: preset.id,
+            baseUrl: (this.#opts.cfg.imageBaseUrl ?? '').trim(),
+            model: (this.#opts.cfg.imageModel ?? '').trim(),
+            apiKey,
+            prompt,
+          });
+          // 生成即存到用户的文件夹（同日覆盖），同时留一份在内存里给面板显示
+          const dir = (this.#opts.cfg.imageSaveDir ?? '').trim() || defaultSaveDir();
+          let savedPath: string | null = null;
+          let saveError: string | null = null;
+          try {
+            savedPath = saveImage(dir, sign.date, result.bytes, result.mime);
+          } catch (error) {
+            saveError = String(error).slice(0, 200);
+          }
+          this.#lastImage = { date: sign.date, bytes: result.bytes, mime: result.mime };
+          if (savedPath) this.#lastSavedPath = savedPath;
+          return {
+            bytes: result.bytes,
+            mime: result.mime,
+            savedPath,
+            saveError,
+            dir,
+            // 兜底过（换了地址或模型）才有这句话；一次就成是 null，不占版面
+            note: result.note ?? null,
+          };
+          } finally {
+            this.#imageInFlight = false;
+          }
+        },
+        lastImage: () => this.#lastImage,
+        saveLocal: (date: string, bytes: Buffer, mime: string) => {
+          const dir = (this.#opts.cfg.imageSaveDir ?? '').trim() || defaultSaveDir();
+          let savedPath: string | null = null;
+          let saveError: string | null = null;
+          try {
+            savedPath = saveImage(dir, date, bytes, mime);
+          } catch (error) {
+            saveError = String(error).slice(0, 200);
+          }
+          this.#lastImage = { date, bytes, mime };
+          if (savedPath) this.#lastSavedPath = savedPath;
+          return { savedPath, saveError, dir };
+        },
+        reveal: () => {
+          const path = this.#lastSavedPath;
+          if (!path) return { opened: false, path: null };
+          return { opened: revealInFolder(path), path };
+        },
+      },
     };
   }
 
@@ -511,13 +676,14 @@ export class OmikujiWorld implements World {
    * 事后补抽别的日子不产生新随机，按既有规则读（当日记录若有——抽的或补录的——否则固定本机盐）。
    * 落盘时顺手裁掉七天前的条目。
    */
-  #saltFor(date: string, opts: { create: boolean }): string {
+  #saltFor(date: string, opts: { create: boolean }): { salt: string; created: boolean } {
     const stored = readDayRecord(this.#opts.dataDir, date);
-    if (stored) return stored.salt;
+    if (stored) return { salt: stored.salt, created: false };
     if (opts.create && date === this.#today()) {
-      return materializeDaySalt(this.#opts.dataDir, date, this.#nowIso()).salt;
+      const made = materializeDaySalt(this.#opts.dataDir, date, this.#nowIso());
+      return { salt: made.salt, created: made.created };
     }
-    return this.#fixedSalt();
+    return { salt: this.#fixedSalt(), created: false };
   }
 
   /** 固定的本机盐：配置填了就用填的，否则用落盘的那一个。它现在只当回落与「两机对齐」用。 */

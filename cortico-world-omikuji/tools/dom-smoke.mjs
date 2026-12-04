@@ -447,6 +447,106 @@ async function drawAndWait(root) {
   check('弹窗不打断牌面与七天', ctx.root.textContent.includes('今天的签还扣着') && chipList().length === 8);
 }
 
+// ------------------------------------------------------------------ 配图
+
+{
+  // ① 没开生图：牌面里不该出现配图区
+  const dir = join(packageDir, '.tmp-test', 'smoke-image-off');
+  const { ctx, deps } = mountPanel(dir, 'builtin');
+  deps.drawFor(deps.today);
+  await bundle.panels.now.mount(ctx);
+  check('没开 AI 时给的是「存一张签纸图」（本地卷轴）', Boolean(byText(ctx.root, '存一张签纸图')));
+  // key 统一在设置页填：面板上不该再有输入框，只留一句指路
+  check('没开 AI 时不给 AI 生图按钮', !byText(ctx.root, '生一张配图'));
+  check('面板上没有 key 输入框（统一到设置页）', findAll(ctx.root, (n) => n.tagName === 'input').length === 0);
+  check('没开 AI 时指路到设置页', ctx.root.textContent.includes('设置'));
+}
+
+{
+  // ② 开了但没填 key：给出提示与密码输入行（快照里把 image 注入进去）
+  const dir = join(packageDir, '.tmp-test', 'smoke-image-nokey');
+  const { ctx, deps } = mountPanel(dir, 'builtin');
+  deps.drawFor(deps.today);
+  const rawInvoke = ctx.invoke;
+  ctx.invoke = async (method, args) => {
+    const out = await rawInvoke(method, args);
+    if (method === 'snapshot') out.image = { provider: 'openai', ready: false, hasKey: false };
+    return out;
+  };
+  await bundle.panels.now.mount(ctx);
+  check('开了生图就出现配图区', ctx.root.textContent.includes('配图'));
+  check('没填 key 时仍可本地出图，同时给出填 key 的入口', Boolean(byText(ctx.root, '存一张签纸图')));
+  check('没填 key 时面板依然没有输入框', findAll(ctx.root, (n) => n.tagName === 'input').length === 0);
+  check('没填 key 时不显示 AI 生图按钮', !byText(ctx.root, '生一张配图'));
+}
+
+{
+  // ③ 就绪：只有一个按钮；点它会走 image → imageFile 两步
+  const dir = join(packageDir, '.tmp-test', 'smoke-image-ready');
+  const { ctx, deps } = mountPanel(dir, 'builtin');
+  deps.drawFor(deps.today);
+  const calls = [];
+  const rawInvoke = ctx.invoke;
+  ctx.invoke = async (method, args) => {
+    calls.push(method);
+    // image 直接给假的元信息（真实现要联网，这里只验面板流程）
+    if (method === 'image') {
+      return {
+        date: TODAY,
+        bytes: 3,
+        mime: 'image/png',
+        savedPath: 'C:\\Pictures\\精灵日签\\2026-11-23.png',
+        saveError: null,
+        dir: 'C:\\Pictures\\精灵日签',
+      };
+    }
+    const out = await rawInvoke(method, args);
+    if (method === 'snapshot') out.image = { provider: 'openai', ready: true, hasKey: true };
+    return out;
+  };
+  ctx.invokeBinary = async (method) => {
+    calls.push('binary:' + method);
+    return new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+  };
+  await bundle.panels.now.mount(ctx);
+  const button = byText(ctx.root, '生一张配图');
+  check('就绪时给出「生一张配图」按钮', Boolean(button));
+  button.listeners.click[0]();
+  // 现在牌面与分享弹窗里各有一张，所以是「至少一张」
+  await until('配图出现', () => findAll(ctx.root, (n) => (n.className ?? '') === 'om-image').length >= 1);
+  check('点一次会依次请求 image 与 imageFile', calls.includes('image') && calls.includes('binary:imageFile'));
+  check('出图后显示保存路径', ctx.root.textContent.includes('已存到'));
+  check('图用 blob 地址铺上', String(findAll(ctx.root, (n) => (n.className ?? '') === 'om-image')[0].src).startsWith('blob:'));
+  check('出图后按钮变成「再生成一张」', Boolean(byText(ctx.root, '再生成一张')));
+  check('出图后弹出分享窗（含复制与在文件夹中显示）', ctx.root.textContent.includes('画好了') && Boolean(byText(ctx.root, '复制图片')) && Boolean(byText(ctx.root, '在文件夹中显示')));
+  check('分享窗里也有图', findAll(ctx.root, (n) => (n.className ?? '') === 'om-image').length === 2);
+  check('一次成图不显示备用路线', !ctx.root.textContent.includes('备用路线'));
+}
+
+{
+  // ④ 服务端兜底过：面板要把「这次实际用的是哪儿」摆出来，别一声不响地换
+  const dir = join(packageDir, '.tmp-test', 'smoke-image-detour');
+  const { ctx, deps } = mountPanel(dir, 'builtin');
+  deps.drawFor(deps.today);
+  const note = '你填的地址没通（这个 key 无权访问该业务空间专属域名（HTTP 403）），这次用的是 https://dashscope.aliyuncs.com；'
+    + '模型 qwen-image 在你账号里没有，这次用的是 qwen-image-3.0。';
+  const rawInvoke = ctx.invoke;
+  ctx.invoke = async (method, args) => {
+    if (method === 'image') {
+      return { date: TODAY, bytes: 3, mime: 'image/png', savedPath: null, saveError: null, dir: 'C:\\Pictures\\精灵日签', note };
+    }
+    const out = await rawInvoke(method, args);
+    if (method === 'snapshot') out.image = { provider: 'qwen', ready: true, hasKey: true };
+    return out;
+  };
+  ctx.invokeBinary = async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+  await bundle.panels.now.mount(ctx);
+  byText(ctx.root, '生一张配图').listeners.click[0]();
+  await until('兜底说明出现', () => ctx.root.textContent.includes('备用路线'));
+  check('兜底过就写明实际用的地址与模型', ctx.root.textContent.includes('qwen-image-3.0'));
+  check('兜底说明里带上你填的那一组为什么没通', ctx.root.textContent.includes('业务空间专属域名'));
+}
+
 // ----------------------------------------------------------------- 排版
 
 {
